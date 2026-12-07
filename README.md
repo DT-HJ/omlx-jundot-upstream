@@ -1,3 +1,97 @@
+# Experimental Branch: Qwen4-35B-A3B Native NVFP4 QAT KV Cache & Compact FP8 Indexer
+
+> [!IMPORTANT]
+> This branch (`exp/qwen4-qsa-nvfp4-fp8-indexer`) is an **experimental research implementation** stacked on `jundot/omlx@3cd3ec7c` (`v0.8.6rc1`) + PR `#6079` (INT8 QSA KV).
+> It brings Alibaba/vLLM's official **Native NVFP4 QAT KV cache** and **Compact FP8 E4M3FN QSA Indexer** to Apple Silicon (M5 Max NAX + custom Metal kernels + 5-tensor paged SSD prefix cache).
+
+### At a Glance (`Qwen4-35B-A3B-oQ8e-mtp`, Apple M5 Max 128 GB)
+
+| Dimension | Baseline | **NVFP4 KV + FP8 Indexer** | Delta |
+|---|---|---|---:|
+| **QSA KV + Indexer Memory (10L)** | `23,720 B/tok` (BF16) / `14,120 B/tok` (INT8 `#6079`) | **`6,080.6 B/tok`** (`0.74 GiB` @ 128K, `5.94 GiB` @ 1M) | **`-74.4%`** vs BF16 / **`-56.9%`** vs INT8 |
+| **Quality vs BF16 (4K sparse + 64 steps)** | KL `0.0`, Top-1 `100%` | Mean KL **`0.000010`**, NLL **`-0.00000 ± 0.00001`**, Top-1 **`100.0%`**, NaN `0` | Near-lossless |
+| **Long-Context NIAH (35% depth)** | 57K / 116K PASS (INT8) | **57K & 116K PASS** (`24.26s` vs `24.91s` at 116K) | `100%` exact match |
+| **Matched M5 Kernel Speedups (vs BF16)** | Decode Attn `0.257 ms` / Indexer `0.231 ms` @ 128K | **Fused NVFP4 Decode `0.198 ms`** / **FP8 Indexer `0.172 ms`** | **`1.30x`** / **`1.35x`** (`1.39x` @ 144K) |
+| **Matched `0.8.6rc1` A/B vs INT8 (`#6079`)** | `4,558 tok/s` (~145K prefill) · `6,361 MiB` SSD | **`4,753 tok/s`** (~145K prefill) · **`3,665 MiB`** SSD | **`+4.3%`** prefill · **`-42.4%`** SSD disk |
+| **Live 128K Server Sweep (PLE + A8 + MTP)** | — | **`4,708 tok/s`** prefill · **`134.1 tok/s`** code decode (`81.2%` MTP) | Peak `phys_footprint` **`42.84 GiB`** |
+
+---
+
+## Background & Reference Specification
+
+Per the official [vLLM Qwen4-35B-A3B Recipe](https://recipes.vllm.ai/Qwen/Qwen4-35B-A3B) ([source YAML](https://github.com/vllm-project/vllm/blob/main/recipes/models/Qwen/Qwen4-35B-A3B.yaml)) and the [Qwen4-35B-A3B model card](https://huggingface.co/Qwen/Qwen4-35B-A3B):
+
+> **Native NVFP4 KV cache**:
+> *"The model is trained with quantization-aware training for a native NVFP4 KV cache (`--kv-cache-dtype nvfp4`), about 3.6x smaller than BF16 K/V; the QSA indexer cache uses FP8 (`--attention-config.indexer_kv_dtype fp8`)."*
+
+### What Is Implemented in This Branch
+
+1. **Bit-exact QAT NVFP4 KV (`group_size=16`, `bits=4`)**
+   - `quantize_nvfp4_qat`: 0/0 bit mismatches against vLLM's [`_store_qat_row`](https://github.com/vllm-project/vllm/blob/main/vllm/models/qwen4_exp/nvidia/ops/qsa_nvfp4.py) — E2M1 nibbles + single-level E4M3FN block scale clamped to `[2^-9, 448.0]`, round-to-nearest-even, no biases, no global scale (`A16KV4` attention).
+   - `sparse_gqa_attention_nvfp4`: M5 NAX `16x32x32` on-chip dequantization with folded `2^22` scale (`maxdiff=0.0` vs dequantized BF16 for both `GQA=8` and `GQA=12`).
+   - `sparse_gqa_decode_nvfp4`: fused 2-pass split-K decode reading packed NVFP4 directly (zero BF16 gather buffer).
+   - `_gather_dequant_nvfp4_kv_rows`: 1-pass strided Metal gather-dequant for batched decode / verify.
+2. **Compact FP8 QSA Indexer + 5-Tensor Paged SSD Cache**
+   - Unscaled signed FP8 E4M3FN (`uint8`) 4-token pooled block bank matching vLLM's [`qsa_indexer.py`](https://github.com/vllm-project/vllm/blob/main/vllm/models/qwen4_exp/nvidia/qsa_indexer.py), with an `O(1)` rolling raw tail (`<= 16` tokens, ~40 KB across 10 layers) for exact Lightning MTP rollback and immediate eviction of historical raw BF16 keys + MRoPE positions.
+   - `indexer_scores_nax` (vectorized `uchar4` FP8 prefill NAX) and `_fp8_indexer_head_scores` (zero-buffer multi-TG FP8 Metal kernel safe past 128K–1M tokens).
+   - 5-tensor paged SSD prefix cache `(keys_w, keys_scales, values_w, values_scales, compressed_index_keys)` with `sequence_stride=4` slicing (`1.48 MiB` per 256-token page across 10 QSA layers) and isolated compatibility signature `qsa_nvfp4_fp8idx_v1`.
+3. **Non-QAT Safeguard for `Qwen3.8-Flash-Next` (`qwen4_exp`)**
+   - Unlike `Qwen4-35B-A3B` (`qwen4_moe`), the [vLLM Qwen3.8-Flash-Next recipe](https://recipes.vllm.ai/Qwen/Qwen3.8-Flash-Next) specifies FP8 KV without NVFP4 KV QAT. Opting into `"nvfp4"` on `qwen4_exp` is permitted for experimentation but emits an explicit quality-degradation warning on both settings save and model load.
+
+---
+
+## Detailed Benchmarks (Apple M5 Max 128 GB)
+
+### 1. Direct Logit Quality & Exact QSA Cache Footprint (Identical Weights)
+
+Measured on `Qwen4-35B-A3B-oQ8e-mtp` across a 4,096-token multilingual + code prefix (Korean, English, Japanese, Python, SQL — past the 2,048-token QSA sparse crossover) followed by 64 teacher-forced sparse decode steps:
+
+| Mode | Mean KL (vs BF16) | Max KL | NLL Delta (95% CI) | Greedy Top-1 | NaN | 32K QSA Cache (10L) | 64K QSA Cache (10L) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **BF16** | `0.000000` | `0.000000` | `+0.00000 ± 0.00000` | `100.0%` | `0` | `~741 MiB` (`23,720 B/tok`) | `~1,482 MiB` (`23,720 B/tok`) |
+| **INT8 (`#6079`)** | `0.000004` | `0.000103` | `-0.00000 ± 0.00001` | `100.0%` | `0` | `441.25 MiB` (`14,120.0 B/tok`) | `882.50 MiB` (`14,120.0 B/tok`) |
+| **NVFP4 + FP8** | **`0.000010`** | **`0.000285`** | **`-0.00000 ± 0.00001`** | **`100.0%`** | **`0`** | **`190.04 MiB` (`6,081.3 B/tok`)** | **`380.04 MiB` (`6,080.6 B/tok`)** |
+
+### 2. End-to-End Server Sweep (`short` → `128K`, `PLE mmap + A8 + Lightning MTP`)
+
+Cold prefill (`cached=0`) followed by 512-token code generation (`temperature=0`, `enable_thinking=false`; idle `phys_footprint = 37.36 GiB`):
+
+| Context | Cold Prefill | Code Decode (MTP ON) | MTP Acceptance | Peak `phys_footprint` | Post `phys_footprint` |
+|---|---:|---:|---:|---:|---:|
+| `short` (149 tok) | `708 tok/s` (`0.21s`) | **`163.3 tok/s`** | `78.8%` | `37.90 GiB` | `37.90 GiB` |
+| `8K` (8,190 tok) | **`5,132 tok/s`** (`1.60s`) | **`143.9 tok/s`** | `80.0%` | `40.12 GiB` | `38.91 GiB` |
+| `32K` (32,767 tok) | **`5,812 tok/s`** (`5.64s`) | **`154.4 tok/s`** | `78.1%` | `41.10 GiB` | `38.49 GiB` |
+| `64K` (65,535 tok) | **`5,197 tok/s`** (`12.61s`) | **`142.3 tok/s`** | `79.3%` | **`41.57 GiB`** | `39.04 GiB` |
+| `128K` (131,071 tok) | **`4,708 tok/s`** (`27.84s`) | **`134.1 tok/s`** | **`81.2%`** | **`42.84 GiB`** | `40.00 GiB` |
+
+- **32K SSD 5-tensor prefix hit**: Turn 1 (`cached=0`, TTFT `6.45s`) → Turn 2 (`cached=24,576`, TTFT **`1.67s`**, `3.86x` faster).
+
+### 3. Matched Isolated `0.8.6rc1` A/B: INT8 (`#6079`) vs NVFP4 + FP8
+
+Same binary (`3cd3ec7c`), same model (`oQ8e-mtp`), same settings (`PLE mmap + A8 + MTP`), fresh SSD cache per arm:
+
+| Workload | INT8 (`#6079`) | **NVFP4 + FP8** | Delta |
+|---|---:|---:|---:|
+| OpenAI API smoke (`normal`, `json`, `code`, `tool`) | 4/4 PASS | **4/4 PASS** | 0 errors |
+| 512-tok code decode (MTP ON) | `157.2 tok/s` (`79.5%` accept) | `150.3 tok/s` (**`80.9%`** accept) | `+1.4%p` MTP accept |
+| Cold prefill ~8.8K / ~36K / ~72K | `5,130` / `5,783` / `5,272 tok/s` | `5,137` / `5,549` / `5,043 tok/s` | `+0.1%` / `-4.0%` / `-4.3%` |
+| Cold prefill **>128K (~145K)** | `4,558 tok/s` (`141K`, `30.98s`) | **`4,753 tok/s`** (`145K`, `30.50s`) | **`+4.3%` faster**, `-160 MiB` RSS |
+| Chat NIAH 57K / 116K (35% depth) | PASS (`10.87s`) / PASS (`24.91s`) | **PASS** (`10.97s`) / **PASS** (**`24.26s`**) | Exact retrieval |
+| SSD prefix cache dir size (incl. GDN sidecars) | `6,361 MiB` | **`3,665 MiB`** | **`-42.4%`** (`-2.70 GiB`) |
+| Concurrency=2 (`8K+6K`, 128 tok each) | `39.6 agg tok/s` (batch MTP parked) | `37.9 agg tok/s` (batch MTP active: `77.9%`/`76.8%`) | Full batch MTP |
+
+### 4. M5 Max Kernel Microbenchmarks & Automated Tests
+
+| Kernel | BF16 | INT8 (`#6079`) | **NVFP4 / FP8** | vs BF16 |
+|---|---:|---:|---:|---:|
+| Main Attention NAX Prefill (`Lq=1024`, 64K scattered) | `3.365 ms` | `2.978 ms` | **`3.300 ms`** | `1.02x` |
+| Main Attention Decode (`Lq=1`, 64K, 2K selected) | `0.257 ms` | `0.199 ms` | **`0.198 ms`** (fused 2-pass) | **`1.30x`** |
+| Indexer Decode Scores (`L=1` @ 64K / 128K / 144K) | `0.197` / `0.231` / `0.221 ms` | — | **`0.157`** / **`0.172`** / **`0.159 ms`** | **`1.26x` / `1.35x` / `1.39x`** |
+
+- **Tests**: `pytest tests/test_qwen4_qsa_nvfp4_kv.py tests/test_qwen4_qsa_int8_kv.py tests/test_scheduler_prefill_memory_guard.py` — **93 passed, 0 failed** (covers vLLM `_store_qat_row` bit-exactness, `GQA=8/12` NAX & decode parity, `>128K` FP8 indexer, rolling tail MTP rollback, batch `merge`/`extend`/`filter`/`extract`/`finalize`, 5-tensor SSD round-trip & signature isolation, and `qwen4_exp` degradation warning).
+
+---
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/icon-rounded-dark.svg" width="140">
