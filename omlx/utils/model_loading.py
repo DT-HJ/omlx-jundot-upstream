@@ -1037,6 +1037,17 @@ def maybe_apply_pre_load_patches(
                 if model_settings is not None
                 else None
             ),
+            qsa_kv_dtype=(
+                getattr(model_settings, "qwen4_qsa_kv_dtype", None)
+                if model_settings is not None
+                else None
+            ),
+            qsa_indexer_kv_dtype=(
+                getattr(model_settings, "qwen4_qsa_indexer_kv_dtype", "auto")
+                if model_settings is not None
+                else "auto"
+            ),
+            model_type=model_type,
         )
 
     if for_vlm and model_type == "glm5_next":

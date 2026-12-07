@@ -1432,10 +1432,14 @@ _KNOWN_SLICEABLE_CACHE_TYPES = frozenset(
         "BatchAffine8KVCache",
         "ChunkedKVCache",
         "MiniMaxM3KVCache",
-        # Both QSA handlers support block slicing, so their growing KV and
+        # QSA handlers support block slicing, so their growing KV and
         # index state must not be copied into every boundary snapshot.
         "QSAKVCache",
         "QSAQuantizedKVCache",
+        "QSANVFP4KVCache",
+        "QSANVFP4BF16KVCache",
+        "QSAInt8FP8KVCache",
+        "QSAFP8IndexKVCache",
     }
 )
 
@@ -4570,16 +4574,26 @@ class Scheduler:
                 for cache in prompt_cache
                 if callable(getattr(cache, "reserve_index_capacity", None))
             ]
-            # Runtime gathers on float QSAKVCache and affine 8-bit (gs=64) QSAQuantizedKVCache.
+            # Runtime gathers on float QSAKVCache, affine 8-bit (gs=64) QSAQuantizedKVCache,
+            # and QAT NVFP4 (gs=16, 4-bit) QSANVFP4KVCache (with BF16 or compact FP8 indexer).
             def _gathered_qsa_cache_ok(cache: Any) -> bool:
                 name = type(cache).__name__
-                if name == "QSAKVCache":
+                if name in {"QSAKVCache", "QSAFP8IndexKVCache"}:
                     return True
-                return (
-                    name == "QSAQuantizedKVCache"
-                    and getattr(cache, "group_size", None) == 64
-                    and getattr(cache, "bits", None) == 8
-                )
+                if name in {"QSANVFP4KVCache", "QSANVFP4BF16KVCache"}:
+                    return (
+                        getattr(cache, "mode", None) == "nvfp4"
+                        and getattr(cache, "group_size", None) == 16
+                        and getattr(cache, "bits", None) == 4
+                    )
+                if name in {"QSAQuantizedKVCache", "QSAInt8FP8KVCache"}:
+                    mode = getattr(cache, "mode", "affine")
+                    gs = getattr(cache, "group_size", None)
+                    bits = getattr(cache, "bits", None)
+                    return (mode == "affine" and gs == 64 and bits == 8) or (
+                        mode == "nvfp4" and gs == 16 and bits == 4
+                    )
+                return False
 
             if not qsa_caches or any(
                 not _gathered_qsa_cache_ok(cache) for cache in qsa_caches

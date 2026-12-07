@@ -286,6 +286,10 @@ def _canonicalize_layer_cache_types(
         "BatchAffine4KVCache": "Affine4KVCache",
         "BatchAffine8KVCache": "Affine8KVCache",
         "BatchQSAQuantizedKVCache": "QSAQuantizedKVCache",
+        "BatchQSANVFP4KVCache": "QSANVFP4KVCache",
+        "BatchQSANVFP4BF16KVCache": "QSANVFP4BF16KVCache",
+        "BatchQSAInt8FP8KVCache": "QSAInt8FP8KVCache",
+        "BatchQSAFP8IndexKVCache": "QSAFP8IndexKVCache",
     }
     return [
         wrapper_to_canonical.get(cache_type, cache_type)
@@ -294,18 +298,41 @@ def _canonicalize_layer_cache_types(
 
 
 _QSA_QUANTIZED_FORMAT_VERSION = "qsa_q8_packed_v1"
+_QSA_NVFP4_FP8IDX_FORMAT_VERSION = "qsa_nvfp4_fp8idx_v1"
+_QSA_NVFP4_BF16IDX_FORMAT_VERSION = "qsa_nvfp4_bf16idx_v1"
+_QSA_Q8_FP8IDX_FORMAT_VERSION = "qsa_q8_fp8idx_v1"
+_QSA_BF16_FP8IDX_FORMAT_VERSION = "qsa_bf16_fp8idx_v1"
+
+_QSA_FORMAT_BY_LAYER_TYPE = {
+    "QSAQuantizedKVCache": _QSA_QUANTIZED_FORMAT_VERSION,
+    "BatchQSAQuantizedKVCache": _QSA_QUANTIZED_FORMAT_VERSION,
+    "QSANVFP4KVCache": _QSA_NVFP4_FP8IDX_FORMAT_VERSION,
+    "BatchQSANVFP4KVCache": _QSA_NVFP4_FP8IDX_FORMAT_VERSION,
+    "QSANVFP4BF16KVCache": _QSA_NVFP4_BF16IDX_FORMAT_VERSION,
+    "BatchQSANVFP4BF16KVCache": _QSA_NVFP4_BF16IDX_FORMAT_VERSION,
+    "QSAInt8FP8KVCache": _QSA_Q8_FP8IDX_FORMAT_VERSION,
+    "BatchQSAInt8FP8KVCache": _QSA_Q8_FP8IDX_FORMAT_VERSION,
+    "QSAFP8IndexKVCache": _QSA_BF16_FP8IDX_FORMAT_VERSION,
+    "BatchQSAFP8IndexKVCache": _QSA_BF16_FP8IDX_FORMAT_VERSION,
+}
+
+
+def _qsa_format_version_for_layers(
+    layer_cache_types: list[str] | tuple[str, ...] | None,
+) -> str | None:
+    if not layer_cache_types:
+        return None
+    for t in layer_cache_types:
+        fmt = _QSA_FORMAT_BY_LAYER_TYPE.get(t)
+        if fmt is not None:
+            return fmt
+    return None
 
 
 def _has_qsa_quantized_layers(
     layer_cache_types: list[str] | tuple[str, ...] | None,
 ) -> bool:
-    return bool(
-        layer_cache_types
-        and any(
-            t in ("QSAQuantizedKVCache", "BatchQSAQuantizedKVCache")
-            for t in layer_cache_types
-        )
-    )
+    return _qsa_format_version_for_layers(layer_cache_types) is not None
 
 
 def _cache_compat_signature(
@@ -354,8 +381,9 @@ def _cache_compat_signature(
     # 4-tensor APC-dequantized QSAQuantizedKVCache blocks; stamp only when
     # QSAQuantizedKVCache layers are present so all other signatures stay
     # byte-identical.
-    if _has_qsa_quantized_layers(layer_cache_types):
-        payload["qsa_quantized_format"] = _QSA_QUANTIZED_FORMAT_VERSION
+    qsa_format = _qsa_format_version_for_layers(layer_cache_types)
+    if qsa_format is not None:
+        payload["qsa_quantized_format"] = qsa_format
     return json.dumps(payload, sort_keys=True, separators=(",", ":"))
 
 
@@ -3068,9 +3096,12 @@ class PagedSSDCacheManager(CacheManager):
         if not self._signature_numerics_match(metadata.cache_signature):
             return False
 
+        expected_qsa_format = _qsa_format_version_for_layers(
+            self._expected_layer_cache_types
+        )
         return not (
-            _has_qsa_quantized_layers(self._expected_layer_cache_types)
-            and payload.get("qsa_quantized_format") != _QSA_QUANTIZED_FORMAT_VERSION
+            expected_qsa_format is not None
+            and payload.get("qsa_quantized_format") != expected_qsa_format
         )
 
     def _signature_numerics_match(self, cache_signature: str) -> bool:

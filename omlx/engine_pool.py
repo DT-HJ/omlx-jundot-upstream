@@ -1363,6 +1363,18 @@ class EnginePool:
                 else None
             )
             add("qwen4_qsa_kv_bits", qwen4_qsa_kv_bits)
+            qwen4_qsa_kv_dtype = (
+                data.get("qwen4_qsa_kv_dtype")
+                if is_qwen4_exp_model_type(entry.config_model_type)
+                else None
+            )
+            add("qwen4_qsa_kv_dtype", qwen4_qsa_kv_dtype)
+            qwen4_qsa_indexer_kv_dtype = (
+                data.get("qwen4_qsa_indexer_kv_dtype", "auto")
+                if is_qwen4_exp_model_type(entry.config_model_type)
+                else "auto"
+            )
+            add("qwen4_qsa_indexer_kv_dtype", qwen4_qsa_indexer_kv_dtype)
             v41_offload, _, _ = self._deepseek_v41_engram_offload_status(
                 entry, settings
             )

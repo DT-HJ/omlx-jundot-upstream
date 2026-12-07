@@ -511,8 +511,18 @@ class ModelSettings:
     # fit under the configured model-memory ceiling but mmap loading can.
     qwen4_ple_ssd_offload: bool = False
     # Qwen4-Exp only: quantize QSA K/V caches to affine 8-bit (group_size=64)
-    # while keeping raw indexer keys in BF16. None = default BF16 QSAKVCache.
+    # while keeping raw indexer keys in BF16. Legacy alias for
+    # ``qwen4_qsa_kv_dtype="int8"``. None = default BF16 QSAKVCache.
     qwen4_qsa_kv_bits: int | None = None
+    # Qwen4-Exp only: explicit QSA KV cache format.
+    # None = BF16, "int8" = affine INT8 (group_size=64), "nvfp4" = QAT NVFP4
+    # (group_size=16, E2M1 + E4M3FN scales; native QAT on Qwen4-35B-A3B,
+    # emits a degradation warning on Qwen3.8-Flash-Next / qwen4_exp).
+    qwen4_qsa_kv_dtype: str | None = None
+    # Qwen4-Exp only: QSA indexer cache representation.
+    # "auto" = "fp8" when qwen4_qsa_kv_dtype == "nvfp4" else "bf16";
+    # "bf16" = raw BF16 indexer history; "fp8" = compact FP8 E4M3FN block bank.
+    qwen4_qsa_indexer_kv_dtype: str = "auto"
     deepseek_v41_engram_ssd_offload: bool = False
     hy4_engram_ssd_offload: bool = False
     # DeepSeek V4.1 CED: during prefill the decoder half only forwards the
@@ -690,6 +700,29 @@ class ModelSettings:
                 "qwen4_qsa_kv_bits must be None or 8, "
                 f"got {self.qwen4_qsa_kv_bits!r}"
             )
+        if self.qwen4_qsa_kv_dtype is not None:
+            normalized_dtype = str(self.qwen4_qsa_kv_dtype).strip().lower()
+            if normalized_dtype in ("", "none", "bf16"):
+                self.qwen4_qsa_kv_dtype = None
+            elif normalized_dtype in ("int8", "nvfp4"):
+                self.qwen4_qsa_kv_dtype = normalized_dtype
+            else:
+                raise ValueError(
+                    "qwen4_qsa_kv_dtype must be None, 'int8', or 'nvfp4', "
+                    f"got {self.qwen4_qsa_kv_dtype!r}"
+                )
+        if self.qwen4_qsa_kv_dtype == "nvfp4" and self.qwen4_qsa_kv_bits == 8:
+            raise ValueError(
+                "Conflicting Qwen4 QSA KV settings: qwen4_qsa_kv_dtype='nvfp4' "
+                "cannot be combined with qwen4_qsa_kv_bits=8"
+            )
+        normalized_idx = str(self.qwen4_qsa_indexer_kv_dtype or "auto").strip().lower()
+        if normalized_idx not in ("auto", "bf16", "fp8"):
+            raise ValueError(
+                "qwen4_qsa_indexer_kv_dtype must be 'auto', 'bf16', or 'fp8', "
+                f"got {self.qwen4_qsa_indexer_kv_dtype!r}"
+            )
+        self.qwen4_qsa_indexer_kv_dtype = normalized_idx
         # The ddtree verify mode was removed; stored settings run as adaptive.
         if self.dflash_verify_mode == "ddtree":
             self.dflash_verify_mode = "adaptive"
