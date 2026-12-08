@@ -2,7 +2,7 @@
 
 > [!IMPORTANT]
 > This branch (`exp/qwen4-qsa-nvfp4-fp8-indexer`) is an **experimental research implementation** stacked on `jundot/omlx@3cd3ec7c` (`v0.8.6rc1`) + PR `#6079` (INT8 QSA KV).
-> It brings Alibaba/vLLM's official **Native NVFP4 QAT KV cache** and **Compact FP8 E4M3FN QSA Indexer** to Apple Silicon (M5 Max NAX + custom Metal kernels + 5-tensor paged SSD prefix cache).
+> It brings Alibaba/vLLM's official **Native NVFP4 QAT KV cache** and **Compact FP8 E4M3FN QSA Indexer** to Apple Silicon (M5 NAX + non-NAX Steel `simdgroup_matrix` kernels for M1–M4 + 5-tensor paged SSD prefix cache).
 
 ### At a Glance (`Qwen4-35B-A3B-oQ8e-mtp`, Apple M5 Max 128 GB)
 
@@ -35,7 +35,11 @@ Per the official [vLLM Qwen4-35B-A3B Recipe](https://recipes.vllm.ai/Qwen/Qwen4-
    - Unscaled signed FP8 E4M3FN (`uint8`) 4-token pooled block bank matching vLLM's [`qsa_indexer.py`](https://github.com/vllm-project/vllm/blob/main/vllm/models/qwen4_exp/nvidia/qsa_indexer.py), with an `O(1)` rolling raw tail (`<= 16` tokens, ~40 KB across 10 layers) for exact Lightning MTP rollback and immediate eviction of historical raw BF16 keys + MRoPE positions.
    - `indexer_scores_nax` (vectorized `uchar4` FP8 prefill NAX) and `_fp8_indexer_head_scores` (zero-buffer multi-TG FP8 Metal kernel safe past 128K–1M tokens).
    - 5-tensor paged SSD prefix cache `(keys_w, keys_scales, values_w, values_scales, compressed_index_keys)` with `sequence_stride=4` slicing (`1.48 MiB` per 256-token page across 10 QSA layers) and isolated compatibility signature `qsa_nvfp4_fp8idx_v1`.
-3. **Non-QAT Safeguard for `Qwen3.8-Flash-Next` (`qwen4_exp`)**
+3. **Non-NAX Apple Silicon (M1–M4) Steel Kernels & `MemoryMonitor` Fix**
+   - `sparse_gqa_attention_nvfp4`: native Steel (`simdgroup_matrix`) on-chip NVFP4 (`group_size=16`) prefill kernel in `omlx/custom_kernels/attention/` (`GQA=8/12`, `bfloat16`/`float16`), eliminating the per-chunk `[1, 128, 2, 2051, 256]` gather-dequant DRAM spike on non-NAX GPUs (`max_err=0.000977` bf16 / `0.000122` fp16, 0 NaN).
+   - Native Steel FP8 indexer dispatch on non-NAX GPUs: converts the compact FP8 pooled index bank once per prefill call (`<=16 MiB` at 256K) and routes directly to `fast.qsa_indexer_scores`, with a 512-row query chunk cap above 128K (`<=128 MiB` FP32 score sheet).
+   - `MemoryMonitor.estimate_resident_kv_bytes` fix: honors `kv_bytes_per_token_override` (`6,080 B/tok`) on `_Qwen4ExpPrefillMemoryProfile` instead of charging BF16 (`23,280 B/tok`) at preflight (critical on 36–64 GB Macs).
+4. **Non-QAT Safeguard for `Qwen3.8-Flash-Next` (`qwen4_exp`)**
    - Unlike `Qwen4-35B-A3B` (`qwen4_moe`), the [vLLM Qwen3.8-Flash-Next recipe](https://recipes.vllm.ai/Qwen/Qwen3.8-Flash-Next) specifies FP8 KV without NVFP4 KV QAT. Opting into `"nvfp4"` on `qwen4_exp` is permitted for experimentation but emits an explicit quality-degradation warning on both settings save and model load.
 
 ---
@@ -88,7 +92,40 @@ Same binary (`3cd3ec7c`), same model (`oQ8e-mtp`), same settings (`PLE mmap + A8
 | Main Attention Decode (`Lq=1`, 64K, 2K selected) | `0.257 ms` | `0.199 ms` | **`0.198 ms`** (fused 2-pass) | **`1.30x`** |
 | Indexer Decode Scores (`L=1` @ 64K / 128K / 144K) | `0.197` / `0.231` / `0.221 ms` | — | **`0.157`** / **`0.172`** / **`0.159 ms`** | **`1.26x` / `1.35x` / `1.39x`** |
 
-- **Tests**: `pytest tests/test_qwen4_qsa_nvfp4_kv.py tests/test_qwen4_qsa_int8_kv.py tests/test_scheduler_prefill_memory_guard.py` — **93 passed, 0 failed** (covers vLLM `_store_qat_row` bit-exactness, `GQA=8/12` NAX & decode parity, `>128K` FP8 indexer, rolling tail MTP rollback, batch `merge`/`extend`/`filter`/`extract`/`finalize`, 5-tensor SSD round-trip & signature isolation, and `qwen4_exp` degradation warning).
+- **Tests**: `pytest tests/test_qwen4_qsa_nvfp4_kv.py tests/test_qwen4_qsa_int8_kv.py tests/test_scheduler_prefill_memory_guard.py` — **93 passed, 0 failed** on M5 Max (and **100 passed, 15 NAX-only skipped, 0 failed** on M4 Max after adding non-NAX Steel NVFP4 parity & `MemoryMonitor` override tests; covers vLLM `_store_qat_row` bit-exactness, `GQA=8/12` NAX / non-NAX Steel / decode parity, `>128K` FP8 indexer, rolling tail MTP rollback, batch `merge`/`extend`/`filter`/`extract`/`finalize`, 5-tensor SSD round-trip & signature isolation, and `qwen4_exp` degradation warning).
+
+---
+
+## Non-NAX Apple Silicon (M1–M4) Validation (Apple M4 Max 36 GB)
+
+The non-NAX Steel (`simdgroup_matrix`) path targets all pre-M5 / non-NAX Apple Silicon GPUs (**M1–M4**, `is_nax_available() == False`) and was validated end-to-end on a **Mac Studio M4 Max 36 GB** (`applegpu_g16s`, `iogpu.wired_limit_mb=30720`, `unsloth/Qwen4-35B-A3B-MLX-4bit`, PLE `mmap` resident `22.88 GB`, `memory_guard_tier="aggressive"`, `prefill_priority="context"`, `max_concurrent_requests=1`, Lightning MTP ON, `a8_prefill_enabled=false`).
+
+### 1. Non-NAX Kernel Microbenchmarks (Apple M4 Max, Single QSA Layer)
+
+| Workload | BF16 + BF16 Idx | NVFP4 + FP8 (Before: Fallback) | **NVFP4 + FP8 (After: Steel)** | Speedup |
+|---|---:|---:|---:|---:|
+| QSA Prefill (`Lq=2048`, 32K) | `33.3 ms` | `141.6 ms` | **`31.4 ms`** | **`4.51x`** vs fallback (`-5.7%` vs BF16) |
+| QSA Prefill (`Lq=2048`, 128K) | `45.8 ms` | `164.6 ms` | **`42.0 ms`** | **`3.92x`** vs fallback (`-8.3%` vs BF16) |
+| FP8 Indexer (`Lq=1024`, 128K) | `3.58 ms` | `13.52 ms` (scalar) | **`3.59 ms`** (native Steel) | **`3.77x`** vs scalar FP8 |
+| QSA Decode (`Lq=1`, 32K / 128K) | `0.289` / `0.406 ms` | — | **`0.219` / `0.265 ms`** | **`1.32x` / `1.53x`** vs BF16 |
+| MTP Verify (`Lq=4`, 32K / 128K) | `0.788` / `0.934 ms` | — | **`0.656` / `0.746 ms`** | **`1.20x` / `1.25x`** vs BF16 |
+
+### 2. End-to-End 36 GB Server Sweep (`short` → `256Ki` Cold + Warm SSD Round-Trip)
+
+Before the non-NAX Steel kernel + `MemoryMonitor` fix, 32K prefill spiked to `28.43 GiB` and aborted under memory pressure (`48.21s`), and 64K+/192K+ were rejected at preflight. With the non-NAX Steel path (`enable_thinking=false`, `max_tokens=256`, `temperature=0`, API smoke 4/4 PASS, 0 errors):
+
+| Context | Prompt Tokens | Cached | TTFT | Cold Prefill | Decode (MTP ON) | MTP Accept | NIAH | Peak `phys_footprint` |
+|---|---:|---:|---:|---:|---:|---:|---|---:|
+| `short` | 100 | 0 | `0.30s` (warm) | — | `128.6–140.2 tok/s` | `86.7–92.7%` | **PASS** | `24.38 GiB` |
+| `32K` cold | 32,716 | 0 | `26.16s` | **`1,250.7 tok/s`** | **`111.3 tok/s`** | `92.0%` | **PASS** | `26.20 GiB` |
+| `32K` warm (SSD) | 33,010 | 32,768 | **`0.64s`** (`40.9x`) | — | **`125.8 tok/s`** | `93.2%` | **PASS** | `24.69 GiB` |
+| `64K` cold | 65,533 | 0 | `52.53s` | **`1,247.6 tok/s`** | **`99.4 tok/s`** | `85.8%` | **PASS** | `26.05 GiB` |
+| `128K` cold | 131,052 | 0 | `109.74s` | **`1,194.2 tok/s`** | **`110.5 tok/s`** | `90.4%` | **PASS** | `26.68 GiB` |
+| `192K` cold | 196,591 | 0 | `169.77s` | **`1,158.0 tok/s`** | **`110.3 tok/s`** | `91.7%` | **PASS** | `26.96 GiB` |
+| `256Ki` cold | 262,096 | 0 | `253.59s` | **`1,033.5 tok/s`** | **`96.3 tok/s`** | `93.6%` | **PASS** | **`28.22 GiB`** |
+| `256Ki` warm (SSD) | 262,391 | 262,144 | **`2.53s`** (`100x`) | — | **`112.4 tok/s`** | `74.5%` (`5.57 tok/cyc`) | **PASS** | **`27.60 GiB`** |
+
+- **`256Ki` 5-tensor SSD prefix hit**: 128 blocks (`1.49 GB`) prefetched in `0.1s` (`14,708 MB/s`), `reconstruct=177.9 ms`, warm TTFT **`2.53s`** vs cold `253.59s`.
 
 ---
 
