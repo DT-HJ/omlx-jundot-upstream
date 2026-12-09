@@ -807,3 +807,142 @@ def test_memory_monitor_resident_kv_honors_nvfp4_override():
     )
     assert mon.is_qwen4_gathered_prefill_profile()
     assert mon.estimate_resident_kv_bytes(262144) == int(6080.0 * 262144)
+
+
+def test_fp8_indexer_block_scores_bit_exact_and_causal():
+    mx.random.seed(321)
+    for dtype in (mx.bfloat16, mx.float16):
+        pk = mx.to_fp8(mx.random.normal((1, 4096, 128)).astype(dtype))
+        for rows in (1, 4, 6, 8, 12):
+            iq = mx.random.normal((1, rows, 4, 128)).astype(dtype)
+            mx.eval(iq, pk)
+
+            got = qsa_fast._fp8_indexer_block_scores(iq, pk, 128)
+            assert got is not None
+            ref_hs = qsa_fast._fp8_indexer_head_scores(iq, pk, 128)
+            ref = mx.sum(mx.maximum(ref_hs, 0), axis=-2) / math.sqrt(128)
+            mx.eval(got, ref)
+            assert mx.array_equal(got.view(mx.uint32), ref.view(mx.uint32)).item()
+
+        # Verify causal masking across a block boundary
+        rows = 8
+        past_len = 4094 * 4 - 2  # 16374 -> row 0 complete=4093, row 7 complete=4095
+        iq = mx.random.normal((1, rows, 4, 128)).astype(dtype)
+        mx.eval(iq, pk)
+        got_causal = qsa_fast._fp8_indexer_block_scores(
+            iq, pk, 128, past_len=past_len, compress_ratio=4
+        )
+        assert got_causal is not None
+        ref_hs = qsa_fast._fp8_indexer_head_scores(iq, pk, 128)
+        ref = mx.sum(mx.maximum(ref_hs, 0), axis=-2) / math.sqrt(128)
+        mx.eval(got_causal, ref)
+        for r in range(rows):
+            complete_r = (past_len + r + 1) // 4
+            assert mx.array_equal(
+                got_causal[0, r, :complete_r].view(mx.uint32),
+                ref[0, r, :complete_r].view(mx.uint32),
+            ).item()
+            assert bool(mx.all(got_causal[0, r, complete_r:] < -1e30).item())
+
+
+def test_long_context_decode_and_verify_over_128k_bit_exact():
+    """Verify >128K decode & MTP verify (crossing 32,768 blocks) match serial fallback."""
+    from omlx.custom_kernels.sparse_index import fast as sparse_fast
+
+    if not sparse_fast.is_native_available() or not sparse_fast.has_symbol(
+        "qsa_topk_indices"
+    ):
+        pytest.skip("native qsa_topk_indices kernel unavailable")
+
+    mx.random.seed(999)
+    # Cross the 32,768-block (128K) threshold: past_len=131069, length=8 -> 131077 tokens (32769 blocks)
+    past_len = 131069
+    length = 8
+    total_tokens = past_len + length  # 131077
+    total_blocks = total_tokens // 4  # 32769 > 32768
+    pk = mx.to_fp8(mx.random.normal((1, total_blocks, 128)).astype(mx.bfloat16))
+    iq = mx.random.normal((1, length, 4, 128)).astype(mx.bfloat16)
+    q = mx.random.normal((1, 16, length, 256)).astype(mx.bfloat16)
+    k_w = mx.random.randint(0, 2**31 - 1, (1, 2, total_tokens, 32), dtype=mx.uint32)
+    k_s = mx.random.randint(1, 110, (1, 2, total_tokens, 16), dtype=mx.uint8)
+    v_w = mx.random.randint(0, 2**31 - 1, (1, 2, total_tokens, 32), dtype=mx.uint32)
+    v_s = mx.random.randint(1, 110, (1, 2, total_tokens, 16), dtype=mx.uint8)
+    mx.eval(pk, iq, q, k_w, k_s, v_w, v_s)
+
+    # 1. Batched >128K verify path (fused block scores + batched native topk)
+    bs_batched = qsa_fast._fp8_indexer_block_scores(
+        iq, pk, 128, past_len=past_len, compress_ratio=4
+    )
+    assert bs_batched is not None
+    sb_batched = qsa_fast._native_topk_indices(bs_batched, 512, min_rows=1)
+    assert sb_batched is not None
+    mx.eval(sb_batched)
+
+    # 2. Compare each row against serial decode with new fast path AND with legacy fallback
+    prev_blk = qsa_fast._FP8_INDEXER_BLOCK_SCORES_DISABLED
+    prev_topk = qsa_fast._NATIVE_QSA_TOPK_DISABLED
+    try:
+        for r in range(length):
+            kt = past_len + r + 1
+            complete = kt // 4
+            # Check strict causality: every selected block < complete
+            assert int(mx.max(sb_batched[0, r]).item()) < complete
+
+            q_r = mx.contiguous(q[:, :, r : r + 1])
+            k_r = (k_w[:, :, :kt], k_s[:, :, :kt])
+            v_r = (v_w[:, :, :kt], v_s[:, :, :kt])
+            iq_r = iq[:, r : r + 1]
+            pk_r = pk[:, :complete]
+
+            out_batched = qsa_fast.contiguous_causal_gathered_qsa_decode(
+                q_r,
+                k_r,
+                v_r,
+                iq_r,
+                pk_r,
+                num_query_heads=16,
+                num_key_value_heads=2,
+                head_dim=256,
+                indexer_head_dim=128,
+                compress_ratio=4,
+                token_budget=2048,
+                selected_blocks=sb_batched[:, r : r + 1, :],
+            )
+
+            qsa_fast._FP8_INDEXER_BLOCK_SCORES_DISABLED = False
+            qsa_fast._NATIVE_QSA_TOPK_DISABLED = False
+            out_fast_serial = qsa_fast.contiguous_causal_gathered_qsa_decode(
+                q_r,
+                k_r,
+                v_r,
+                iq_r,
+                pk_r,
+                num_query_heads=16,
+                num_key_value_heads=2,
+                head_dim=256,
+                indexer_head_dim=128,
+                compress_ratio=4,
+                token_budget=2048,
+            )
+
+            qsa_fast._FP8_INDEXER_BLOCK_SCORES_DISABLED = True
+            qsa_fast._NATIVE_QSA_TOPK_DISABLED = True
+            out_ref = qsa_fast.contiguous_causal_gathered_qsa_decode(
+                q_r,
+                k_r,
+                v_r,
+                iq_r,
+                pk_r,
+                num_query_heads=16,
+                num_key_value_heads=2,
+                head_dim=256,
+                indexer_head_dim=128,
+                compress_ratio=4,
+                token_budget=2048,
+            )
+            mx.eval(out_batched, out_fast_serial, out_ref)
+            assert mx.array_equal(out_batched, out_ref).item()
+            assert mx.array_equal(out_fast_serial, out_ref).item()
+    finally:
+        qsa_fast._FP8_INDEXER_BLOCK_SCORES_DISABLED = prev_blk
+        qsa_fast._NATIVE_QSA_TOPK_DISABLED = prev_topk
