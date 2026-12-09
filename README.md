@@ -39,7 +39,11 @@ Per the official [vLLM Qwen4-35B-A3B Recipe](https://recipes.vllm.ai/Qwen/Qwen4-
    - `sparse_gqa_attention_nvfp4`: native Steel (`simdgroup_matrix`) on-chip NVFP4 (`group_size=16`) prefill kernel in `omlx/custom_kernels/attention/` (`GQA=8/12`, `bfloat16`/`float16`), eliminating the per-chunk `[1, 128, 2, 2051, 256]` gather-dequant DRAM spike on non-NAX GPUs (`max_err=0.000977` bf16 / `0.000122` fp16, 0 NaN).
    - Native Steel FP8 indexer dispatch on non-NAX GPUs: converts the compact FP8 pooled index bank once per prefill call (`<=16 MiB` at 256K) and routes directly to `fast.qsa_indexer_scores`, with a 512-row query chunk cap above 128K (`<=128 MiB` FP32 score sheet).
    - `MemoryMonitor.estimate_resident_kv_bytes` fix: honors `kv_bytes_per_token_override` (`6,080 B/tok`) on `_Qwen4ExpPrefillMemoryProfile` instead of charging BF16 (`23,280 B/tok`) at preflight (critical on 36–64 GB Macs).
-4. **Non-QAT Safeguard for `Qwen3.8-Flash-Next` (`qwen4_exp`)**
+4. **>128K Decode & Speculative Verify Optimization (All Apple Silicon, M1–M5)**
+   - `_fp8_indexer_block_scores`: fused multi-row Metal kernel that reads each compact FP8 pooled block once across all `R` query rows (`chunked <= 8` rows for zero register spill) and computes the exact `ReLU + head sum / sqrt(128)` reduction with optional per-row causal `-FLT_MAX` masking in registers — eliminating the `[1, R, 4, P]` FP32 intermediate head-score buffer (80 MiB across 10 layers at `256Ki`, `R=8`).
+   - Native `qsa_topk_indices(min_rows=1)` above `128K` (`> 32,768` blocks, where `decode_block_selection_tokens`'s `PER=32` single-TG cap drops out): replaces the per-row `mx.argpartition + mx.sort` fallback with one batched native top-k launch across all verify rows (already sorted ascending, bit-for-bit exact with `argpartition + sort`).
+   - Lifts the compact FP8 grouped-scoring cap in `_row_exact_gathered_verify` from `length <= 4` to `length <= 16` (benefiting wider speculative verify windows such as DFlash2 `b=8` as well as standard MTP) and fixes `_indexer_keys_to_float(pooled_keys, dtype=mx.float32)` signature compatibility (`test_qwen4_verify_attention_rows.py`).
+5. **Non-QAT Safeguard for `Qwen3.8-Flash-Next` (`qwen4_exp`)**
    - Unlike `Qwen4-35B-A3B` (`qwen4_moe`), the [vLLM Qwen3.8-Flash-Next recipe](https://recipes.vllm.ai/Qwen/Qwen3.8-Flash-Next) specifies FP8 KV without NVFP4 KV QAT. Opting into `"nvfp4"` on `qwen4_exp` is permitted for experimentation but emits an explicit quality-degradation warning on both settings save and model load.
 
 ---
@@ -92,7 +96,7 @@ Same binary (`3cd3ec7c`), same model (`oQ8e-mtp`), same settings (`PLE mmap + A8
 | Main Attention Decode (`Lq=1`, 64K, 2K selected) | `0.257 ms` | `0.199 ms` | **`0.198 ms`** (fused 2-pass) | **`1.30x`** |
 | Indexer Decode Scores (`L=1` @ 64K / 128K / 144K) | `0.197` / `0.231` / `0.221 ms` | — | **`0.157`** / **`0.172`** / **`0.159 ms`** | **`1.26x` / `1.35x` / `1.39x`** |
 
-- **Tests**: `pytest tests/test_qwen4_qsa_nvfp4_kv.py tests/test_qwen4_qsa_int8_kv.py tests/test_scheduler_prefill_memory_guard.py` — **93 passed, 0 failed** on M5 Max (and **100 passed, 15 NAX-only skipped, 0 failed** on M4 Max after adding non-NAX Steel NVFP4 parity & `MemoryMonitor` override tests; covers vLLM `_store_qat_row` bit-exactness, `GQA=8/12` NAX / non-NAX Steel / decode parity, `>128K` FP8 indexer, rolling tail MTP rollback, batch `merge`/`extend`/`filter`/`extract`/`finalize`, 5-tensor SSD round-trip & signature isolation, and `qwen4_exp` degradation warning).
+- **Tests**: `pytest tests/test_qwen4_qsa_nvfp4_kv.py tests/test_qwen4_qsa_int8_kv.py tests/test_scheduler_prefill_memory_guard.py` — **93 passed, 0 failed** on M5 Max; full Qwen4/QSA suite on M4 Max — **671 passed, 258 skipped, 0 failed** (including `test_qwen4_qsa_nvfp4_kv.py` 17 passed / 7 NAX-only skipped and `test_qwen4_verify_attention_rows.py` 22 passed; covers vLLM `_store_qat_row` bit-exactness, `GQA=8/12` NAX / non-NAX Steel / decode parity, `>128K` 32,768-block boundary fused FP8 block scores + batched native top-k bit-exactness, rolling tail MTP rollback, batch `merge`/`extend`/`filter`/`extract`/`finalize`, 5-tensor SSD round-trip & signature isolation, and `qwen4_exp` degradation warning).
 
 ---
 
@@ -126,6 +130,28 @@ Before the non-NAX Steel kernel + `MemoryMonitor` fix, 32K prefill spiked to `28
 | `256Ki` warm (SSD) | 262,391 | 262,144 | **`2.53s`** (`100x`) | — | **`112.4 tok/s`** | `74.5%` (`5.57 tok/cyc`) | **PASS** | **`27.60 GiB`** |
 
 - **`256Ki` 5-tensor SSD prefix hit**: 128 blocks (`1.49 GB`) prefetched in `0.1s` (`14,708 MB/s`), `reconstruct=177.9 ms`, warm TTFT **`2.53s`** vs cold `253.59s`.
+
+### 3. `>128K` Fused FP8 Indexer & Batched Native Top-K (`256Ki` Decode / Verify)
+
+Above `128K` (`32,768` blocks), `decode_block_selection_tokens` exceeded its `PER=32` thread limit and fell back to per-row `mx.argpartition + mx.sort`, while `_row_exact_gathered_verify` capped grouped indexer scoring at `length <= 4`. Adding `_fp8_indexer_block_scores` + batched `qsa_topk_indices(min_rows=1)` + `length <= 16` FP8 batching eliminates both bottlenecks across all Apple Silicon (M1–M5, pure Python + `mx.fast.metal_kernel`, no C++ rebuild required).
+
+**10-Layer Chained QSA Microbenchmark (`256Ki`, 65,536 blocks, 10 distinct 8 MiB FP8 banks, Apple M4 Max):**
+
+| Verify Width `R` | `idx + topk` Before (Fallback) | **`idx + topk` After (Fused + Native Top-K)** | Speedup | Total 10L QSA (`+NVFP4 attn`) |
+|---|---:|---:|---:|---:|
+| `R=1` (serial decode) | `1.41 ms` | **`0.78 ms`** | **`1.81x`** | `2.01 → 1.38 ms` |
+| `R=4` (MTP `d0=3`) | `3.83 ms` | **`1.15 ms`** | **`3.33x`** | `5.63 → 2.95 ms` |
+| `R=6` | `6.39 ms` | **`1.43 ms`** | **`4.47x`** | `9.03 → 4.07 ms` |
+| `R=8` (e.g. DFlash2 `b=8`) | `8.55 ms` | **`1.67 ms`** | **`5.12x`** | `11.92 → 5.03 ms` (`32K` baseline: `4.77 ms`) |
+
+**Matched `256Ki` Warm SSD Server A/B (`cached=260,752`, `Qwen4-35B-A3B-MLX-4bit`, Lightning MTP `d0=3` `R<=4`, `temperature=0`, `enable_thinking=false`):**
+
+| Turn | Before (`b04be01c`) | **After (Fused + Native Top-K)** | Delta | Output Parity |
+|---|---:|---:|---:|---|
+| `warm1` (256 tok, NIAH PASS) | `120.6 tok/s` (`backbone 24.41 ms/cyc`) | **`121.8–122.7 tok/s`** (`backbone 23.58–23.73 ms/cyc`, TTFT `0.99s`) | **`-3.4%` backbone** (`+1.2–2.1 tok/s`) | **100% char-exact** (972/972 chars) |
+| `warm2` (512 tok) | `110.2 tok/s` (`backbone 22.21 ms/cyc`) | **`111.9 tok/s`** (`backbone 21.82 ms/cyc`, TTFT `0.97s`) | **`-1.8%` backbone** (`+1.7 tok/s`) | **100% char-exact** (2,271/2,271 chars) |
+
+*(Because Qwen4 Lightning MTP uses `d0=3` (`R <= 4`), live per-step savings are `0.4–0.8 ms/cyc`; wider verify windows such as `R=8` or 18-QSA-layer 72L looped models see larger gains from the `5.1x` `idx+topk` reduction.)*
 
 ---
 
